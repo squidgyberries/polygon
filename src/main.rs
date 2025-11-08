@@ -1,10 +1,9 @@
 use std::f32::consts::PI;
 
-use bevy::{
-    asset::RenderAssetUsages,
-    color::palettes::css::{LIME, RED, WHITE},
-    mesh::PrimitiveTopology,
-    prelude::*, winit::WinitSettings,
+use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*, winit::WinitSettings};
+use bevy_egui::{
+    EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui,
+    input::{egui_wants_any_keyboard_input, egui_wants_any_pointer_input},
 };
 
 fn main() {
@@ -19,11 +18,21 @@ fn main() {
             }),
             ..default()
         }))
+        .add_plugins(EguiPlugin::default())
+        .init_resource::<State>()
         .insert_resource(Vertices(Vec::new()))
         .add_systems(Startup, setup)
-        .add_systems(Update, (draw_gizmos, keyboard_input))
-        .add_observer(on_click_new_vertex)
+        .add_systems(
+            Update,
+            (
+                draw_gizmos,
+                handle_click.run_if(not(egui_wants_any_pointer_input)),
+                keyboard_input.run_if(not(egui_wants_any_keyboard_input)),
+            ),
+        )
+        .add_systems(EguiPrimaryContextPass, ui_system)
         .add_observer(on_vertices_updated)
+        .add_observer(on_polygon_color_updated)
         .run();
 }
 
@@ -34,15 +43,51 @@ struct PolygonMesh(AssetId<Mesh>);
 struct PolygonTriangles(Vec<[f32; 3]>);
 
 #[derive(Resource)]
+struct PolygonMaterial(AssetId<ColorMaterial>);
+
+#[derive(Resource)]
 struct Vertices(Vec<Vec2>);
+
+#[derive(Resource)]
+struct State {
+    vertices: usize,
+    triangles: usize,
+    draw_wireframe: bool,
+    draw_edges: bool,
+    draw_points: bool,
+    wireframe_color: egui::Color32,
+    edge_color: egui::Color32,
+    point_color: egui::Color32,
+    polygon_color: egui::Color32,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            vertices: 0,
+            triangles: 0,
+            draw_wireframe: true,
+            draw_edges: true,
+            draw_points: true,
+            wireframe_color: egui::Color32::RED,
+            edge_color: egui::Color32::GREEN,
+            point_color: egui::Color32::GREEN,
+            polygon_color: egui::Color32::WHITE,
+        }
+    }
+}
 
 #[derive(Event)]
 struct VerticesUpdated;
+
+#[derive(Event)]
+struct PolygonColorUpdated;
 
 fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
+    state: Res<State>,
 ) {
     commands.spawn(Camera2d);
 
@@ -57,27 +102,31 @@ fn setup(
     commands.insert_resource(PolygonMesh(mesh.id()));
     commands.insert_resource(PolygonTriangles(triangles));
 
-    commands.spawn((
-        Mesh2d(mesh),
-        MeshMaterial2d(materials.add(Color::from(WHITE))),
-    ));
+    let material = materials.add(Color::from(Srgba::from_u8_array(
+        state.polygon_color.to_array(),
+    )));
+    commands.insert_resource(PolygonMaterial(material.id()));
+
+    commands.spawn((Mesh2d(mesh), MeshMaterial2d(material)));
 }
 
-fn on_click_new_vertex(
-    click: On<Pointer<Click>>,
+fn handle_click(
     mut vertices: ResMut<Vertices>,
+    mouse_button_input: Res<ButtonInput<MouseButton>>,
     camera: Single<(&Camera, &GlobalTransform)>,
+    windows: Query<&Window>,
     mut commands: Commands,
 ) {
-    if click.button != PointerButton::Primary {
+    let Ok(windows) = windows.single() else {
         return;
-    }
+    };
 
     let (camera, camera_transform) = *camera;
-    if let Some(pos) = camera
-        .viewport_to_world(camera_transform, click.pointer_location.position)
-        .ok()
+    if let Some(pos) = windows
+        .cursor_position()
+        .and_then(|cursor| camera.viewport_to_world(camera_transform, cursor).ok())
         .map(|ray| ray.origin.truncate())
+        && mouse_button_input.just_released(MouseButton::Left)
     {
         let num_vertices = vertices.0.len();
         if num_vertices == 0 {
@@ -85,6 +134,11 @@ fn on_click_new_vertex(
         } else {
             vertices.0.push(pos);
         }
+        commands.trigger(VerticesUpdated);
+    }
+
+    if mouse_button_input.just_released(MouseButton::Right) {
+        vertices.0.pop();
         commands.trigger(VerticesUpdated);
     }
 }
@@ -104,13 +158,14 @@ fn draw_gizmos(
     mut gizmos: Gizmos,
     vertices: Res<Vertices>,
     triangles: Res<PolygonTriangles>,
+    state: Res<State>,
 ) {
     if vertices.0.is_empty() {
         return;
     }
 
     // Draw wireframe
-    if !triangles.0.is_empty() {
+    if state.draw_wireframe && !triangles.0.is_empty() {
         for i in (0..triangles.0.len()).step_by(3) {
             let linestrip = [
                 Vec3::from(triangles.0[i]).truncate(),
@@ -118,18 +173,36 @@ fn draw_gizmos(
                 Vec3::from(triangles.0[i + 2]).truncate(),
                 Vec3::from(triangles.0[i]).truncate(),
             ];
-            gizmos.linestrip_2d(linestrip, RED);
+            gizmos.linestrip_2d(
+                linestrip,
+                Srgba::from_u8_array(state.wireframe_color.to_array()),
+            );
         }
     }
 
     // Draw edges
-    let mut linestrip = Vec::with_capacity(vertices.0.len() + 1);
-    for i in 0..vertices.0.len() {
-        gizmos.circle_2d(vertices.0[i], 5.0, LIME);
-        linestrip.push(vertices.0[i]);
+    if state.draw_edges {
+        let mut linestrip = Vec::with_capacity(vertices.0.len() + 1);
+        for i in 0..vertices.0.len() {
+            linestrip.push(vertices.0[i]);
+        }
+        linestrip.push(vertices.0[0]);
+        gizmos.linestrip_2d(
+            linestrip,
+            Srgba::from_u8_array(state.edge_color.to_array()),
+        );
     }
-    linestrip.push(vertices.0[0]);
-    gizmos.linestrip_2d(linestrip, LIME);
+
+    // Draw points
+    if state.draw_points {
+        for i in 0..vertices.0.len() {
+            gizmos.circle_2d(
+                vertices.0[i],
+                5.0,
+                Srgba::from_u8_array(state.point_color.to_array()),
+            );
+        }
+    }
 }
 
 fn on_vertices_updated(
@@ -138,6 +211,7 @@ fn on_vertices_updated(
     polygon_mesh: Res<PolygonMesh>,
     mut polygon_triangles: ResMut<PolygonTriangles>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut state: ResMut<State>,
 ) {
     if let Some(triangulated_mesh) = triangulate(&vertices.0) {
         polygon_triangles.0 = triangulated_mesh;
@@ -146,6 +220,19 @@ fn on_vertices_updated(
     }
     if let Some(mesh_handle) = meshes.get_mut(polygon_mesh.0) {
         mesh_handle.insert_attribute(Mesh::ATTRIBUTE_POSITION, polygon_triangles.0.clone());
+    }
+    state.vertices = vertices.0.len();
+    state.triangles = polygon_triangles.0.len() / 3;
+}
+
+fn on_polygon_color_updated(
+    _event: On<PolygonColorUpdated>,
+    state: Res<State>,
+    polygon_material: Res<PolygonMaterial>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+) {
+    if let Some(material_handle) = materials.get_mut(polygon_material.0) {
+        material_handle.color = Color::from(Srgba::from_u8_array(state.polygon_color.to_array()));
     }
 }
 
@@ -248,4 +335,32 @@ fn check_ccw(linked_vertices: &Vec<(Vec2, usize, usize)>) -> bool {
     }
 
     return sum > 0.0;
+}
+
+fn ui_system(mut contexts: EguiContexts, mut state: ResMut<State>, mut commands: Commands) -> Result {
+    egui::Window::new("Config")
+        .title_bar(false)
+        .movable(false)
+        .collapsible(false)
+        .resizable(false)
+        .show(contexts.ctx_mut()?, |ui| {
+            ui.label(format!("Vertices: {}", state.vertices));
+            ui.label(format!("Triangles: {}", state.triangles));
+            ui.checkbox(&mut state.draw_wireframe, "Draw Wireframe");
+            ui.checkbox(&mut state.draw_edges, "Draw Edges");
+            ui.checkbox(&mut state.draw_points, "Draw Points");
+            ui.label("Wireframe Color");
+            ui.color_edit_button_srgba(&mut state.wireframe_color);
+            ui.label("Edge Color");
+            ui.color_edit_button_srgba(&mut state.edge_color);
+            ui.label("Point Color");
+            ui.color_edit_button_srgba(&mut state.point_color);
+            ui.label("Polygon Color");
+            let polygon_color_ui = ui.color_edit_button_srgba(&mut state.polygon_color);
+            if polygon_color_ui.changed() {
+                commands.trigger(PolygonColorUpdated);
+            }
+        });
+
+    Ok(())
 }
